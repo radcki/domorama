@@ -127,8 +127,8 @@ public class PictureFrameEntryLibrary(
                 if (geolocation != null)
                 {
                     var coordinate = new GeoCoordinates(geolocation.Value.Latitude, geolocation.Value.Longitude);
-                    var address = await geoLocationService.GetAddressForLocation(coordinate);
-                    pictureFrameEntry.PictureInfo.GeoLocation = new GeoLocation(coordinate, address);
+                    var geoLocation = await geoLocationService.GetAddressForLocation(coordinate, cancellationToken);
+                    pictureFrameEntry.PictureInfo.GeoLocation = geoLocation;
                     break;
                 }
             }
