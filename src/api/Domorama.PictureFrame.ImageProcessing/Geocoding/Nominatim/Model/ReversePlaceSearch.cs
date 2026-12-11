@@ -4,7 +4,7 @@ namespace Domorama.PictureFrame.ImageProcessing.Geocoding.Nominatim.Model
 {
     public abstract class ReversePlaceSearch
     {
-        public record Request(double Latitude, double Longitude);
+        public record Request(double Latitude, double Longitude, IEnumerable<string>? AcceptLanguage);
 
         public class Response
         {

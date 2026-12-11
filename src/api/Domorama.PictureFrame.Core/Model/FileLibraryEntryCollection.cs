@@ -32,9 +32,11 @@ public class FileLibraryEntryCollection
 
     public bool TryRemove(FileLibraryEntry file)
     {
-        if (!Items.Remove(file))
+        var index = Items.FindIndex(item => item.FileId == file.FileId);
+        if (index < 0)
             return false;
 
+        Items.RemoveAt(index);
         LastUpdateDate = DateTime.UtcNow;
         return true;
     }

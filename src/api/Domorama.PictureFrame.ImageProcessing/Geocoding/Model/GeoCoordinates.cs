@@ -3,6 +3,21 @@
 public record GeoCoordinates(double Latitude, double Longitude)
 {
     /// <summary>
+    /// Returns the great-circle distance to another coordinate in meters.
+    /// </summary>
+    public double DistanceToMeters(GeoCoordinates other)
+    {
+        const double earthRadiusMeters = 6_371_000;
+        var latitude = double.DegreesToRadians(Latitude);
+        var otherLatitude = double.DegreesToRadians(other.Latitude);
+        var halfLatitudeDifference = Math.Sin((otherLatitude - latitude) / 2);
+        var halfLongitudeDifference = Math.Sin(double.DegreesToRadians(other.Longitude - Longitude) / 2);
+        var haversine = halfLatitudeDifference * halfLatitudeDifference
+                      + Math.Cos(latitude) * Math.Cos(otherLatitude) * halfLongitudeDifference * halfLongitudeDifference;
+        return 2 * earthRadiusMeters * Math.Asin(Math.Sqrt(Math.Clamp(haversine, 0, 1)));
+    }
+
+    /// <summary>
     /// Converts a decimal degree angle into its corresponding DMS (degrees-minutes-seconds) representation as a string,
     /// of format:
     /// <c>-1° 23' 4.56"</c>

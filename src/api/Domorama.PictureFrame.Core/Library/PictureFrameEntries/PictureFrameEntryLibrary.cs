@@ -9,6 +9,8 @@ using Domorama.PictureFrame.ImageProcessing.FaceDetection;
 using Domorama.PictureFrame.ImageProcessing.Geocoding;
 using Domorama.PictureFrame.ImageProcessing.Geocoding.Model;
 using Domorama.PictureFrame.ImageProcessing.Metadata;
+using Domorama.PictureFrame.ImageProcessing.SemanticEmbedding;
+using Domorama.PictureFrame.ImageProcessing.SemanticEmbedding.Model;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 
@@ -27,11 +29,10 @@ public class PictureFrameEntryLibrary(
 {
     private readonly Dictionary<Guid, PictureFrameEntry> _pictureFrameEntries = [];
 
-
     private bool _isLoaded;
-    private DateTime SavedAt { get; set; }
-    private DateTime LastModificationAt { get; set; }
-    private bool HasPendingChanges() => LastModificationAt > SavedAt;
+    private readonly SemaphoreSlim _saveLock = new(1, 1);
+    private long _modificationVersion;
+    private long _savedVersion;
 
     public async Task LoadAsync()
     {
@@ -49,15 +50,16 @@ public class PictureFrameEntryLibrary(
         var fileLibraryPictureFileCollections = await fileLibrary.GetPictureFileCollectionsAsync();
         foreach (var pictureFileCollection in fileLibraryPictureFileCollections)
         {
-            if (!_pictureFrameEntries.ContainsKey(pictureFileCollection.FileLibraryEntryCollectionId))
-            {
-                var pictureFrameEntry = new PictureFrameEntry() { FileLibraryEntryCollectionId = pictureFileCollection.FileLibraryEntryCollectionId };
-                _pictureFrameEntries.Add(pictureFrameEntry.FileLibraryEntryCollectionId, pictureFrameEntry);
+            if (_pictureFrameEntries.ContainsKey(pictureFileCollection.FileLibraryEntryCollectionId))
+                continue;
 
-                NotifyLibraryChanged();
-            }
+            var pictureFrameEntry = new PictureFrameEntry() { FileLibraryEntryCollectionId = pictureFileCollection.FileLibraryEntryCollectionId };
+            _pictureFrameEntries.Add(pictureFrameEntry.FileLibraryEntryCollectionId, pictureFrameEntry);
+
+            NotifyLibraryChanged();
         }
 
+        await geoLocationService.SubmitKnownGeoLocations(_pictureFrameEntries.Select(x => x.Value.PictureInfo.GeoLocation).OfType<GeoLocation>());
         _isLoaded = true;
     }
 
@@ -72,21 +74,32 @@ public class PictureFrameEntryLibrary(
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
         while (await timer.WaitForNextTickAsync())
-        {
-            if (HasPendingChanges())
-            {
-                logger.LogInformation($"Saving library changes...");
-                var data = new PictureFrameEntryLibraryData();
-                data.PictureFrameEntries.AddRange(_pictureFrameEntries.Values);
+            await SaveChangesAsync();
+    }
 
-                await storage.Save(data);
-                NotifyLibrarySaved();
-                logger.LogInformation($"Library saved");
-            }
-            else
-            {
-                logger.LogDebug("No changes to save.");
-            }
+    /// <summary>Saves pending changes without overlapping with autosave.</summary>
+    public async Task SaveChangesAsync(CancellationToken cancellationToken = default)
+    {
+        await _saveLock.WaitAsync(cancellationToken);
+        try
+        {
+            var version = Interlocked.Read(ref _modificationVersion);
+            if (version == _savedVersion)
+                return;
+
+            var data = new PictureFrameEntryLibraryData();
+            data.PictureFrameEntries.AddRange(_pictureFrameEntries.Values);
+            await storage.Save(data);
+            _savedVersion = version;
+            logger.LogInformation("Picture library saved");
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Failed to save picture library. Changes will be retried.");
+        }
+        finally
+        {
+            _saveLock.Release();
         }
     }
 
@@ -171,10 +184,51 @@ public class PictureFrameEntryLibrary(
         }
     }
 
+    /// <summary>Extracts missing or stale embeddings for the active picture groups.</summary>
+    public async Task PerformSemanticEmbeddingExtraction(ISemanticEmbeddingService embeddingService,
+                                                         IProgress<PictureLibraryTaskProgress> progress,
+                                                         CancellationToken cancellationToken = default)
+    {
+        await IterateImages(entry => !entry.PictureInfo.IsSemanticIndexingDone, progress, ExecuteProcessing, cancellationToken);
+
+        async ValueTask ExecuteProcessing(PictureFrameEntry pictureFrameEntry, Mat image)
+        {
+            var saved = pictureFrameEntry.PictureInfo.SemanticEmbedding;
+            try
+            {
+                var collection = await fileLibrary.TryGetPictureFileCollectionsAsync(pictureFrameEntry.FileLibraryEntryCollectionId);
+                if (collection == null)
+                {
+                    return;
+                }
+
+                if (saved != null && saved.Version == embeddingService.Version && embeddingService.Validate(saved))
+                    return;
+
+                var embedding = embeddingService.Encode(image);
+
+                pictureFrameEntry.PictureInfo.SemanticEmbedding = embedding;
+                pictureFrameEntry.PictureInfo.IsSemanticIndexingDone = true;
+                NotifyLibraryChanged();
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                if (saved == null)
+                    throw;
+
+                pictureFrameEntry.PictureInfo.SemanticEmbedding = null;
+                pictureFrameEntry.PictureInfo.IsSemanticIndexingDone = false;
+                NotifyLibraryChanged();
+                throw;
+            }
+        }
+    }
+
     private async Task IterateFileLibraryEntries(Func<PictureFrameEntry, bool> selector,
                                                  IProgress<PictureLibraryTaskProgress> progress,
                                                  Func<PictureFrameEntry, FileLibraryEntryCollection, ValueTask> action,
-                                                 CancellationToken cancellationToken = default)
+                                                 CancellationToken cancellationToken = default,
+                                                 int? maxDegreeOfParallelism = null)
     {
         var stopwatch = Stopwatch.StartNew();
         var toProcess = _pictureFrameEntries.Values
@@ -203,18 +257,21 @@ public class PictureFrameEntryLibrary(
 
                 await action(pictureFrameEntry, collection);
             }
+            catch (OperationCanceledException) when (processingCancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception e)
             {
-                logger.LogError(e, "Processing failure");
+                logger.LogError(e, "Processing failed for picture {PictureId}", pictureFrameEntry.FileLibraryEntryCollectionId);
             }
 
-            done++;
-            progress.Report(new(done, todo, stopwatch.Elapsed));
+            progress.Report(new(Interlocked.Increment(ref done), todo, stopwatch.Elapsed));
         }
 
         var processingOptions = new ParallelOptions()
                                 {
-                                    MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1),
+                                    MaxDegreeOfParallelism = maxDegreeOfParallelism ?? Math.Max(1, Environment.ProcessorCount - 1),
                                     CancellationToken = cancellationToken
                                 };
 
@@ -255,12 +312,7 @@ public class PictureFrameEntryLibrary(
 
     private void NotifyLibraryChanged()
     {
-        LastModificationAt = DateTime.UtcNow;
-    }
-
-    private void NotifyLibrarySaved()
-    {
-        SavedAt = DateTime.UtcNow;
+        Interlocked.Increment(ref _modificationVersion);
     }
 }
 

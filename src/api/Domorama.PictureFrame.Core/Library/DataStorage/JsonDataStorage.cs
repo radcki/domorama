@@ -11,29 +11,22 @@ public class JsonDataStorageConfiguration<T>()
 public class JsonDataStorage<T>(ILogger<JsonDataStorage<T>> logger, JsonDataStorageConfiguration<T> configuration) : IDataStorage<T> where T : new()
 {
     private readonly string _path = configuration.Path;
-    private ILogger<JsonDataStorage<T>> _logger = logger;
+    private readonly ILogger<JsonDataStorage<T>> _logger = logger;
 
 
     /// <inheritdoc />
     public async Task Save(T data)
     {
-        var tempFileName = Path.GetTempFileName();
+        var target = Path.GetFullPath(_path);
+        var tempFileName = Path.Combine(Path.GetDirectoryName(target)!, $".{Guid.NewGuid():N}.tmp");
         try
         {
-            if (File.Exists(_path))
-            {
-            }
-
-            await using (FileStream createStream = File.Create(tempFileName))
+            await using (var createStream = new FileStream(tempFileName, FileMode.CreateNew, FileAccess.Write))
             {
                 await JsonSerializer.SerializeAsync(createStream, data);
             }
 
-            File.Move(tempFileName, _path, true);
-        }
-        catch (Exception e)
-        {
-            _logger.LogError(e, "Failed to save data");
+            File.Move(tempFileName, target, true);
         }
         finally
         {
@@ -52,6 +45,10 @@ public class JsonDataStorage<T>(ILogger<JsonDataStorage<T>> logger, JsonDataStor
         {
             await using FileStream readStream = File.OpenRead(_path);
             data = await JsonSerializer.DeserializeAsync<T>(readStream);
+        }
+        catch (FileNotFoundException)
+        {
+            return new T();
         }
         catch (Exception e)
         {

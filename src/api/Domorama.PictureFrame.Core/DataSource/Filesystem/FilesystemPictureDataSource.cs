@@ -57,7 +57,7 @@ public class FilesystemPictureDataSource(
                     break;
                 }
 
-                var subdirectory = fileInfo.DirectoryName?.Remove(0, sourceDirectory.Length);
+                var subdirectory = fileInfo.DirectoryName?.Remove(0, sourceDirectory.Length).Trim('/','\\');
                 var filesystemRecord = new FilesystemRecord(sourceDirectory, subdirectory ?? "", fileInfo.Name, fileInfo.Length);
 
                 yield return filesystemRecord;

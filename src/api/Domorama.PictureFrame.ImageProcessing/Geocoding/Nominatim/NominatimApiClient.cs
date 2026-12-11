@@ -14,12 +14,17 @@ public class NominatimApiClient(IHttpClientFactory httpClientFactory)
     {
         var url = @"https://nominatim.openstreetmap.org/reverse";
 
-        var response = await GetRequest<ReversePlaceSearch.Response>(url, new()
-                                                                     {
-                                                                         { "lat", request.Latitude.ToString(CultureInfo.InvariantCulture) },
-                                                                         { "lon", request.Longitude.ToString(CultureInfo.InvariantCulture) },
-                                                                         { "format", "json" },
-                                                                     });
+        Dictionary<string, string> parameters = new()
+                                                {
+                                                    { "lat", request.Latitude.ToString(CultureInfo.InvariantCulture) },
+                                                    { "lon", request.Longitude.ToString(CultureInfo.InvariantCulture) },
+                                                    { "format", "json" },
+                                                };
+        if (request.AcceptLanguage != null)
+        {
+            parameters["accept-language"] = string.Join(",", request.AcceptLanguage.Select(x => x.Trim().ToLowerInvariant()));
+        }        
+        var response = await GetRequest<ReversePlaceSearch.Response>(url, parameters);
         return response;
     }
 

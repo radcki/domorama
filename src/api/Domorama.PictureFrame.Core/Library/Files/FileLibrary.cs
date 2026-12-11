@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Collections.Concurrent;
 using Domorama.PictureFrame.Core.DataSource.Filesystem;
 using Domorama.PictureFrame.Core.Library.DataStorage;
 using Domorama.PictureFrame.Core.Library.Files.Services;
@@ -12,11 +13,11 @@ public class FileLibrary(FileGroupingService fileGroupingService, FilesystemPict
     private readonly Dictionary<Guid, FileLibraryEntry> _knownFiles = [];
     private readonly Dictionary<Guid, FileLibraryEntryCollection> _pictureFileCollections = [];
     private readonly Dictionary<Guid, FileLibraryEntryCollection> _fileCollectionsIndex = [];
+    private readonly SemaphoreSlim _saveLock = new(1, 1);
     private bool _isLoaded;
 
-    private DateTime SavedAt { get; set; }
-    private DateTime LastModificationAt { get; set; }
-    private bool HasPendingChanges() => LastModificationAt > SavedAt;
+    private long _modificationVersion;
+    private long _savedVersion;
 
     public async Task LoadAsync()
     {
@@ -79,17 +80,33 @@ public class FileLibrary(FileGroupingService fileGroupingService, FilesystemPict
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
         while (await timer.WaitForNextTickAsync())
+            await SaveChangesAsync();
+    }
+
+    /// <summary>Saves pending file changes, including the group IDs used by the picture library.</summary>
+    public async Task SaveChangesAsync()
+    {
+        await _saveLock.WaitAsync();
+        try
         {
-            if (HasPendingChanges())
-            {
-                logger.LogInformation($"Saving library changes...");
-                var data = new FileLibraryData();
-                data.KnownFiles.AddRange(_knownFiles.Values);
-                data.PictureFileInfoCollections.AddRange(_pictureFileCollections.Values);
-                await storage.Save(data);
-                NotifyLibrarySaved();
-                logger.LogInformation($"Library saved");
-            }
+            var version = Interlocked.Read(ref _modificationVersion);
+            if (version == _savedVersion)
+                return;
+
+            var data = new FileLibraryData();
+            data.KnownFiles.AddRange(_knownFiles.Values);
+            data.PictureFileInfoCollections.AddRange(_pictureFileCollections.Values);
+            await storage.Save(data);
+            _savedVersion = version;
+            logger.LogInformation("File library saved");
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Failed to save file library. Changes will be retried");
+        }
+        finally
+        {
+            _saveLock.Release();
         }
     }
 
@@ -113,25 +130,29 @@ public class FileLibrary(FileGroupingService fileGroupingService, FilesystemPict
         var newFiles = filesystemRecords.Where(newFile => _knownFiles.Values.All(knownFile => knownFile.FilesystemRecord.GetFullPath() != newFile.GetFullPath())).ToList();
         var todo = newFiles.Count;
         var done = 0;
+        var scannedFiles = new ConcurrentBag<FileLibraryEntry>();
 
         async ValueTask ReadBasicFileInfo(FilesystemRecord newFile, CancellationToken token)
         {
             try
             {
                 var newFileInfo = await filesystemPictureDataSource.ReadBasicFileInfo(newFile);
-                _knownFiles.Add(newFileInfo.FileId, newFileInfo);
-                NotifyLibraryChanged();
+                scannedFiles.Add(newFileInfo);
             }
             catch (Exception e)
             {
                 logger.LogError(e, "Failed to read basic file info. Path: {FullPath}", newFile.GetFullPath());
             }
 
-            done++;
-            progress.Report(new(done, todo, stopwatch.Elapsed));
+            progress.Report(new(Interlocked.Increment(ref done), todo, stopwatch.Elapsed));
         }
 
         await Parallel.ForEachAsync(newFiles, FileProcessingParallelOptions(), ReadBasicFileInfo);
+        foreach (var scannedFile in scannedFiles)
+        {
+            _knownFiles.Add(scannedFile.FileId, scannedFile);
+            NotifyLibraryChanged();
+        }
         //
         // foreach (var newFile in newFiles)
         // {
@@ -193,13 +214,13 @@ public class FileLibrary(FileGroupingService fileGroupingService, FilesystemPict
                 {
                     collection = new FileLibraryEntryCollection([fileInfo]);
                     _pictureFileCollections.Add(collection.FileLibraryEntryCollectionId, collection);
-                    _fileCollectionsIndex[fileInfo.FileId] = collection;
                 }
                 else
                 {
                     collection.Add(fileInfo);
                 }
 
+                _fileCollectionsIndex[fileInfo.FileId] = collection;
                 fileInfo.GroupingDone = true;
                 NotifyLibraryChanged();
             }
@@ -216,7 +237,8 @@ public class FileLibrary(FileGroupingService fileGroupingService, FilesystemPict
 
     public void RemoveFile(FileLibraryEntry fileLibraryEntry)
     {
-        _knownFiles.Remove(fileLibraryEntry.FileId);
+        if (_knownFiles.Remove(fileLibraryEntry.FileId))
+            NotifyLibraryChanged();
 
         if (!_fileCollectionsIndex.TryGetValue(fileLibraryEntry.FileId, out var fileInfoCollection))
             return;
@@ -228,17 +250,11 @@ public class FileLibrary(FileGroupingService fileGroupingService, FilesystemPict
         }
 
         _fileCollectionsIndex.Remove(fileLibraryEntry.FileId);
-        NotifyLibraryChanged();
     }
 
     private void NotifyLibraryChanged()
     {
-        LastModificationAt = DateTime.UtcNow;
-    }
-
-    private void NotifyLibrarySaved()
-    {
-        SavedAt = DateTime.UtcNow;
+        Interlocked.Increment(ref _modificationVersion);
     }
 }
 
